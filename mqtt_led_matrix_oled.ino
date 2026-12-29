@@ -25,6 +25,7 @@ struct Led {
   
   // Blink-Funktion
   bool blinkEnabled;    // Blinken an/aus
+  bool pulse; // Softes Blinken
   float blinkFrequency; // Hz (z.B. 1.0 für 1x pro Sekunde)
   unsigned long blinkInterval; // Berechnetes Intervall in ms
   unsigned long lastBlinkTime; // Letzter Wechsel
@@ -64,6 +65,7 @@ void updateBlink() {
   
   for (int i = 0; i < NUM_LEDS; i++) {
     if (leds[i].blinkEnabled && leds[i].state) {
+      if (leds[i].pulse) continue;
       if (now - leds[i].lastBlinkTime >= leds[i].blinkInterval / 2) {
         // Blinkzustand umschalten
         leds[i].blinkState = !leds[i].blinkState;
@@ -78,9 +80,21 @@ void updateBlink() {
 }
 
 void updateLEDs() {
+  unsigned long now = millis();
   for (int i = 0; i < NUM_LEDS; i++) {
     if (leds[i].state) {
-      if (leds[i].blinkEnabled && !leds[i].blinkState) {
+      if (leds[i].blinkEnabled && leds[i].pulse && leds[i].blinkInterval) {
+        unsigned long elapsed = now - leds[i].lastBlinkTime;
+        unsigned long phaseMs = elapsed % leds[i].blinkInterval;
+        leds[i].lastBlinkTime = now - phaseMs;
+        // Cosine fade between 15% and 100% of the original RGB values.
+        float phase = float(phaseMs) / leds[i].blinkInterval;
+        float level = 0.575f + 0.425f * cosf(2.0f * PI * phase);
+        uint32_t color = leds[i].color;
+        pixels.setPixelColor(i, lroundf(((color >> 16) & 255) * level),
+                                lroundf(((color >> 8) & 255) * level),
+                                lroundf((color & 255) * level));
+      } else if (leds[i].blinkEnabled && !leds[i].blinkState) {
         // Blink-Zustand: AUS (im Blink-Rhythmus)
         pixels.setPixelColor(i, 0);
       } else {
@@ -122,11 +136,13 @@ void saveLEDStates() {
     String keyState = "led" + String(i) + "_state";
     String keyColor = "led" + String(i) + "_color";
     String keyBlink = "led" + String(i) + "_blink";
+    String keyPulse = "led" + String(i) + "_pulse";
     String keyFreq = "led" + String(i) + "_freq";
     
     preferences.putBool(keyState.c_str(), leds[i].state);
     preferences.putUInt(keyColor.c_str(), leds[i].color);
     preferences.putBool(keyBlink.c_str(), leds[i].blinkEnabled);
+    preferences.putBool(keyPulse.c_str(), leds[i].pulse);
     preferences.putFloat(keyFreq.c_str(), leds[i].blinkFrequency);
     
     leds[i].changed = false;
@@ -168,11 +184,13 @@ void loadLEDStates() {
     String keyState = "led" + String(i) + "_state";
     String keyColor = "led" + String(i) + "_color";
     String keyBlink = "led" + String(i) + "_blink";
+    String keyPulse = "led" + String(i) + "_pulse";
     String keyFreq = "led" + String(i) + "_freq";
     
     leds[i].state = preferences.getBool(keyState.c_str(), false);
     leds[i].color = preferences.getUInt(keyColor.c_str(), 0xFFFFFF);
     leds[i].blinkEnabled = preferences.getBool(keyBlink.c_str(), DEFAULT_BLINK_ENABLED);
+    leds[i].pulse = preferences.getBool(keyPulse.c_str(), false);
     leds[i].blinkFrequency = preferences.getFloat(keyFreq.c_str(), DEFAULT_BLINK_FREQUENCY_HZ);
     leds[i].blinkInterval = frequencyToInterval(leds[i].blinkFrequency);
     leds[i].blinkState = true; // Start mit an
@@ -225,6 +243,11 @@ String getMqtt0BlinkTopic(int ledIndex) {
   return "mqtt.0." + String(DEVICE_NAME) + ".led" + ledNum + ".blink";
 }
 
+String getMqtt0PulseTopic(int ledIndex) {
+  String ledNum = String(ledIndex + 1);
+  if (ledNum.length() < 2) ledNum = "0" + ledNum;
+  return "mqtt.0." + String(DEVICE_NAME) + ".led" + ledNum + ".pulse";
+}
 String getMqtt0FreqTopic(int ledIndex) {
   String ledNum = String(ledIndex + 1);
   if (ledNum.length() < 2) ledNum = "0" + ledNum;
@@ -279,6 +302,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     bool newState = (value == "1" || value == "true" || value == "on");
     if (leds[ledIndex].state != newState) {
       leds[ledIndex].state = newState;
+      if (newState && leds[ledIndex].pulse) leds[ledIndex].lastBlinkTime = millis();
       leds[ledIndex].changed = true;
       anyStateChanged = true;
       changed = true;
@@ -295,10 +319,11 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       }
     }
   }
-  else if (type == "blink") {
+  else if (type == "blink" || type == "pulse") {
+    bool& setting = type == "pulse" ? leds[ledIndex].pulse : leds[ledIndex].blinkEnabled;
     bool newBlink = (value == "1" || value == "true" || value == "on");
-    if (leds[ledIndex].blinkEnabled != newBlink) {
-      leds[ledIndex].blinkEnabled = newBlink;
+    if (setting != newBlink) {
+      setting = newBlink;
       leds[ledIndex].blinkState = true; // Reset auf an
       leds[ledIndex].lastBlinkTime = millis();
       leds[ledIndex].changed = true;
@@ -308,7 +333,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       if (DEBUG) {
         Serial.print("LED ");
         Serial.print(ledIndex + 1);
-        Serial.print(" blink: ");
+        Serial.print(type == "pulse" ? " pulse: " : " blink: ");
         Serial.println(newBlink ? "ON" : "OFF");
       }
     }
@@ -356,6 +381,11 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
                        leds[ledIndex].blinkEnabled ? "true" : "false", 
                        true);
       }
+      else if (type == "pulse") {
+        client.publish(getMqtt0PulseTopic(ledIndex).c_str(),
+                       leds[ledIndex].pulse ? "true" : "false",
+                       true);
+      }
       else if (type == "freq") {
         char freqStr[10];
         dtostrf(leds[ledIndex].blinkFrequency, 1, 1, freqStr);
@@ -384,11 +414,12 @@ void reconnectMQTT() {
                      (String(DEVICE_NAME) + "/status").c_str(), 0, true, "offline")) {
     if (DEBUG) Serial.println("connected!");
     
-    // Topics subscriben (ALLE 4 Typen pro LED)
+    // Topics subscriben (ALLE 5 Typen pro LED)
     for (int i = 0; i < NUM_LEDS; i++) {
       client.subscribe(getMqtt0StateTopic(i).c_str());
       client.subscribe(getMqtt0ColorTopic(i).c_str());
       client.subscribe(getMqtt0BlinkTopic(i).c_str());
+      client.subscribe(getMqtt0PulseTopic(i).c_str());
       client.subscribe(getMqtt0FreqTopic(i).c_str());
     }
     
@@ -405,6 +436,9 @@ void reconnectMQTT() {
                      leds[i].blinkEnabled ? "true" : "false", 
                      true);
       
+      client.publish(getMqtt0PulseTopic(i).c_str(),
+                     leds[i].pulse ? "true" : "false",
+                     true);
       char freqStr[10];
       dtostrf(leds[i].blinkFrequency, 1, 1, freqStr);
       client.publish(getMqtt0FreqTopic(i).c_str(), freqStr, true);
@@ -501,6 +535,7 @@ void setup() {
     leds[i].state = false;
     leds[i].color = 0xFFFFFF;
     leds[i].blinkEnabled = DEFAULT_BLINK_ENABLED;
+    leds[i].pulse = false;
     leds[i].blinkFrequency = DEFAULT_BLINK_FREQUENCY_HZ;
     leds[i].blinkInterval = frequencyToInterval(DEFAULT_BLINK_FREQUENCY_HZ);
     leds[i].blinkState = true;
